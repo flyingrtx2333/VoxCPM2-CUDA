@@ -13,24 +13,32 @@ from .policy import Policy
 class Replay:
     """Keep every captured pointer alive and limit specializations per function."""
 
-    def __init__(self, fn, capacity):
+    def __init__(self, fn, capacity, *, preserve_layout=False):
+        self.preserve_layout = preserve_layout
         self.fn = fn
         self.capacity = capacity
         self.entries = {}
 
-    @staticmethod
-    def signature(value):
+    def signature(self, value):
         if torch.is_tensor(value):
-            return value.shape, value.dtype, value.device
+            stride = value.stride() if self.preserve_layout else None
+            return value.shape, value.dtype, value.device, stride
         return type(value), value
+
+    def _buffer(self, value):
+        if not torch.is_tensor(value):
+            return value
+        if self.preserve_layout:
+            # The single-patch input is a dense transpose. Repacking it changes
+            # downstream BF16 waveforms on the tested GPU.
+            return value.clone(memory_format=torch.preserve_format)
+        return value.contiguous().clone()
 
     def capture(self, args, kwargs):
         # Only deterministic parts of decoding are captured. Noise is sampled
         # upstream before solve_euler, and KV positions are explicit tensor inputs.
         values = (*args, *kwargs.values())
-        buffers = tuple(
-            v.contiguous().clone() if torch.is_tensor(v) else v for v in values
-        )
+        buffers = tuple(self._buffer(v) for v in values)
         positional = buffers[: len(args)]
         named = dict(zip(kwargs, buffers[len(args) :]))
         current = torch.cuda.current_stream()
@@ -91,7 +99,7 @@ class Engine:
         self.solver = Replay(
             m.feat_decoder.solve_euler, len(policy.steps) * len(policy.guidance)
         )
-        self.encoder = Replay(m.feat_encoder.forward, 1)
+        self.encoder = Replay(m.feat_encoder.forward, 1, preserve_layout=True)
         self.hooks = [
             (m.feat_decoder, "solve_euler", self.solver),
             (m.feat_encoder, "forward", self.encoder),

@@ -97,3 +97,18 @@ class EngineTests(unittest.TestCase):
         ):
             pool.submit(self.engine.generate, "hello", self.path, seed=0).result()
         self.assertFalse(self.calls)
+
+    def test_single_patch_preserves_dense_transpose(self):
+        x = self.torch.arange(256, dtype=self.torch.bfloat16)
+        x = x.reshape(1, 64, 4).transpose(1, 2).unsqueeze(1)
+        encoder = self.engine.encoder
+        self.assertFalse(x.is_contiguous())
+        buf = encoder._buffer(x)
+        self.assertEqual(x.stride(), buf.stride())
+        self.assertTrue(self.torch.equal(x, buf))
+        self.assertNotEqual(buf.data_ptr(), x.data_ptr())
+        self.assertNotEqual(encoder.signature(x), encoder.signature(x.contiguous()))
+        encoder.entries[((), (encoder.signature(x),))] = "occupied"
+        encoder.fn = lambda v: v
+        dense = x.contiguous()
+        self.assertIs(encoder(dense), dense)
