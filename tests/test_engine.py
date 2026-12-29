@@ -112,3 +112,24 @@ class EngineTests(unittest.TestCase):
         encoder.fn = lambda v: v
         dense = x.contiguous()
         self.assertIs(encoder(dense), dense)
+
+    def test_batch_guards_and_order(self):
+        job = {"text": "Hello", "reference": self.path, "seed": 3}
+        e = self.engine
+        e.batches[2] = Obj(run=lambda rows: [r.seed for r in rows])
+        self.assertEqual(e.generate_batch([job, dict(job, seed=0)]), [3, 0])
+        for bad in (
+            [job],
+            [job, dict(job, steps=7)],
+            [job, dict(job, text="a" * 999)],
+            [job, dict(job, seed=-1)],
+        ):
+            with self.assertRaises(ValueError):
+                e.generate_batch(bad)
+        with (
+            ThreadPoolExecutor(1) as pool,
+            self.assertRaisesRegex(RuntimeError, "owns"),
+        ):
+            pool.submit(e.generate_batch, [job, job]).result()
+        self.assertFalse(e.disabled)
+        self.assertIs(self.m.base_lm.kv_cache, e.full[0])

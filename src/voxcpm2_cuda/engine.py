@@ -2,6 +2,7 @@
 
 import re
 import threading
+from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
 
@@ -13,7 +14,10 @@ from .policy import Policy
 class Replay:
     """Keep every captured pointer alive and limit specializations per function."""
 
-    def __init__(self, fn, capacity, *, preserve_layout=False):
+    def __init__(
+        self, fn, capacity, *, preserve_layout=False, capture_context=nullcontext
+    ):
+        self.capture_context = capture_context
         self.preserve_layout = preserve_layout
         self.fn = fn
         self.capacity = capacity
@@ -59,20 +63,23 @@ class Replay:
         if key not in self.entries:
             if len(self.entries) >= self.capacity:
                 return self.fn(*args, **kwargs)
-            self.entries[key] = self.capture(args, kwargs)
+            with self.capture_context():
+                self.entries[key] = self.capture(args, kwargs)
         buffers, graph, output, _stream = self.entries[key]
         for dst, src in zip(buffers, values):
             if torch.is_tensor(src):
                 dst.copy_(src)
         graph.replay()
         # Upstream retains previous features across decode iterations.
+        if isinstance(output, tuple):
+            return tuple(t.clone() for t in output)
         return output.clone()
 
 
 class Engine:
     """Own one *uncompiled* VoxCPM2 instance on one thread and one GPU."""
 
-    def __init__(self, model, policy=None):
+    def __init__(self, model, policy=None, *, pack_dit=False):
         policy = policy or Policy()
         self.owner = threading.get_ident()
         self.model = model
@@ -96,8 +103,15 @@ class Engine:
             self.short = tuple(lm.kv_cache for lm in self.lms)
         finally:
             self._select(self.full)
+        self.capture_context = nullcontext
+        if pack_dit:
+            from .packing import PackedDiT
+
+            self.capture_context = PackedDiT(m).capture
         self.solver = Replay(
-            m.feat_decoder.solve_euler, len(policy.steps) * len(policy.guidance)
+            m.feat_decoder.solve_euler,
+            len(policy.steps) * len(policy.guidance),
+            capture_context=self.capture_context,
         )
         self.encoder = Replay(m.feat_encoder.forward, 1, preserve_layout=True)
         self.hooks = [
@@ -108,6 +122,7 @@ class Engine:
         self.reference = lru_cache(maxsize=32)(self._reference)
         self.last_route = "idle"
         self.disabled = False
+        self.batches = {}
 
     def _select(self, caches):
         for lm, cache in zip(self.lms, caches):
@@ -124,6 +139,7 @@ class Engine:
     def stats(self):
         return {
             "captures": sum(len(r.entries) for _, _, r in self.hooks),
+            "batch_captures": sum(len(b.replay.entries) for b in self.batches.values()),
             "references": self.reference.cache_info().currsize,
             "disabled": self.disabled,
             "route": self.last_route,
@@ -132,10 +148,7 @@ class Engine:
             "reserved_mib": torch.cuda.memory_reserved() // 2**20,
         }
 
-    @torch.inference_mode()
-    def generate(
-        self, text, reference, *, seed, cfg=2.05, steps=12, limit=145, eager=False
-    ):
+    def _prepare(self, text, reference, cfg, steps, limit):
         if threading.get_ident() != self.owner:
             raise RuntimeError("Call generate on the thread that owns the model")
         if not text.strip():
@@ -144,14 +157,65 @@ class Engine:
         path = Path(reference).resolve(strict=True)
         stat = path.stat()
         prompt = self.reference(str(path), stat.st_mtime_ns, stat.st_size)
+        tokens = self.m.text_tokenizer(text)
         route = self.policy.route(
-            tokens=len(self.m.text_tokenizer(text)),
+            tokens=len(tokens),
             frames=prompt["ref_audio_feat"].shape[0],
             limit=limit,
             steps=steps,
             cfg=cfg,
             full_length=self.full_length,
         )
+        return text, tokens, prompt, route
+
+    @torch.inference_mode()
+    def generate_batch(self, jobs):
+        """Return complete waveforms in input order for two or four short jobs."""
+        from .batch import Decoder, Row
+
+        if threading.get_ident() != self.owner:
+            raise RuntimeError("Call generate_batch on the thread that owns the model")
+        if self.disabled:
+            raise RuntimeError("Acceleration disabled")
+        if len(jobs) not in (2, 4):
+            raise ValueError("Use exactly two or four jobs")
+        rows = []
+        for job in jobs:
+            cfg, steps = job.get("cfg", 2.05), job.get("steps", 12)
+            seed, limit = job["seed"], job.get("limit", 145)
+            if steps != 12 or not isinstance(seed, int) or not 0 <= seed < 2**63:
+                raise ValueError("Batch jobs require 12 steps and a valid seed")
+            if not isinstance(limit, int) or set(job) - {
+                "text",
+                "reference",
+                "cfg",
+                "steps",
+                "seed",
+                "limit",
+            }:
+                raise ValueError("Invalid batch parameters")
+            _, tokens, prompt, route = self._prepare(
+                job["text"], job["reference"], cfg, steps, limit
+            )
+            if route != "graph":
+                raise ValueError("Batch requires short inputs and supported guidance")
+            rows.append(Row(tokens, prompt["ref_audio_feat"], seed, cfg, limit))
+
+        width = len(rows)
+        try:
+            if width not in self.batches:
+                self.batches[width] = Decoder(self, width)
+            self.last_route = f"batch-{width}"
+            return self.batches[width].run(rows)
+        except RuntimeError:
+            self.disabled = True
+            raise
+
+    @torch.inference_mode()
+    def generate(
+        self, text, reference, *, seed, cfg=2.05, steps=12, limit=145, eager=False
+    ):
+        text, _, prompt, route = self._prepare(text, reference, cfg, steps, limit)
         self.last_route = "eager" if eager or self.disabled else route
         accelerated = self.last_route == "graph"
         try:

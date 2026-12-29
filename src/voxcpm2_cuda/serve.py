@@ -8,6 +8,7 @@ import queue
 import secrets
 import threading
 import time
+import zipfile
 from concurrent.futures import Future
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -65,6 +66,26 @@ def wav_bytes(samples):
     return buf.getvalue()
 
 
+def parse_batch(jobs, voices):
+    if not isinstance(jobs, list) or len(jobs) not in (2, 4):
+        raise ValueError("Expected two or four items")
+    parsed = [parse(job, voices) for job in jobs]
+    if any(j["steps"] != 12 or j["cfg"] not in (1.84, 2.05) for j in parsed):
+        raise ValueError("Unsupported batch profile")
+    return parsed
+
+
+def synthesize(engine, job):
+    if not isinstance(job, list):
+        return wav_bytes(engine.generate(**job))
+    waves = engine.generate_batch(job)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as archive:
+        for i, samples in enumerate(waves):
+            archive.writestr(f"{i:03d}.wav", wav_bytes(samples))
+    return buf.getvalue()
+
+
 class Service(ThreadingHTTPServer):
     def __init__(self, port, voices, version=__version__):
         super().__init__(("127.0.0.1", port), Handler)
@@ -101,9 +122,12 @@ class Service(ThreadingHTTPServer):
             job, future = self.pending.get()
             self.active.set()
             try:
-                data = wav_bytes(engine.generate(**job))
+                data = synthesize(engine, job)
                 self.info["jobs"] += 1
                 result = 200, data, engine.last_route
+            except ValueError:
+                self.info["failures"] += 1
+                result = 400, {"error": "invalid input or audio"}, None
             except Exception as exc:  # noqa: BLE001 - resolve the pending HTTP request
                 self.info["failures"] += 1
                 print("Synthesis failed", type(exc).__name__, flush=True)
@@ -123,8 +147,9 @@ class Handler(BaseHTTPRequestHandler):
         audio = isinstance(payload, bytes)
         body = payload if audio else json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(status)
+        mime = "application/zip" if self.path == "/speak-batch" else "audio/wav"
         self.send_header(
-            "Content-Type", "audio/wav" if audio else "application/json; charset=utf-8"
+            "Content-Type", mime if audio else "application/json; charset=utf-8"
         )
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -140,7 +165,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200 if status["status"] == "ready" else 503, status)
 
     def do_POST(self):
-        if self.path != "/speak":
+        if self.path not in ("/speak", "/speak-batch"):
             return self.send(404, {})
         if self.headers.get_content_type() != "application/json":
             return self.send(415, {})
@@ -152,10 +177,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             try:
                 size = int(self.headers.get("Content-Length", 0))
-                if not 1 <= size <= 8192:
+                batch = self.path == "/speak-batch"
+                if not 1 <= size <= (32768 if batch else 8192):
                     raise ValueError
                 self.connection.settimeout(10)
-                job = parse(json.loads(self.rfile.read(size)), server.voices)
+                parser = parse_batch if batch else parse
+                job = parser(json.loads(self.rfile.read(size)), server.voices)
             except (
                 ValueError,
                 TypeError,
@@ -173,7 +200,9 @@ class Handler(BaseHTTPRequestHandler):
             server.admission.release()
 
 
-def serve(model_dir, voices, *, port=9882, fraction=None, version=__version__):
+def serve(
+    model_dir, voices, *, port=9882, fraction=None, version=__version__, pack_dit=False
+):
     if not voices or not all(v.path.is_file() for v in voices.values()):
         raise ValueError("Supply at least one readable voice reference")
     with Service(port, voices, version) as server:
@@ -184,7 +213,7 @@ def serve(model_dir, voices, *, port=9882, fraction=None, version=__version__):
 
         torch.set_num_threads(min(7, os.cpu_count() or 1))
         torch.set_num_interop_threads(1)
-        engine = Engine(load_model(model_dir, fraction))
+        engine = Engine(load_model(model_dir, fraction), pack_dit=pack_dit)
         server.run(engine, torch.cuda.get_device_name(0))
 
 
@@ -194,6 +223,7 @@ def main():
     cli.add_argument("--voices", type=Path, required=True)
     cli.add_argument("--port", type=int, default=9882)
     cli.add_argument("--fraction", type=float)
+    cli.add_argument("--pack-dit", action="store_true")
     args = cli.parse_args()
     config = json.loads(args.voices.read_text(encoding="utf-8"))
     voices = {
@@ -204,7 +234,13 @@ def main():
         )
         for key, v in config.items()
     }
-    serve(args.model, voices, port=args.port, fraction=args.fraction)
+    serve(
+        args.model,
+        voices,
+        port=args.port,
+        fraction=args.fraction,
+        pack_dit=args.pack_dit,
+    )
 
 
 if __name__ == "__main__":
