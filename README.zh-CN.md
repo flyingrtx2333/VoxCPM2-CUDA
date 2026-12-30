@@ -93,4 +93,14 @@ voxcpm2-bench --model models/VoxCPM2 --reference local/reader.wav \
 python -m unittest discover -s tests -q
 ~~~
 
+## Windows 桌面控制面板
+
+在 64 位 Windows 上，可以从桌面或托盘打开小窗，查看语音服务状态、合成计数、排队数和 GPU 显存。关闭窗口会收起到托盘。停止服务需要确认，正在合成或排队时禁用停止按钮。
+
+~~~powershell
+.\windows\install.ps1 -TaskName 'VoxCPM2' -Port 9882
+~~~
+
+将示例任务名换成本机的语音服务计划任务名。安装脚本在本机编译并创建桌面快捷方式，保留原有计划任务和开机设置。[首次设置、日常使用与卸载](windows/README.md)
+
 使用 [Apache-2.0](LICENSE) 许可证。上游代码、模型权重与第三方依赖遵循各自的许可。

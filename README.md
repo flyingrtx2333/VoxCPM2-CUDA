@@ -66,6 +66,16 @@ curl -fsS http://127.0.0.1:9882/speak -H 'Content-Type: application/json' \
 - The service binds only to IPv4 loopback. It has no authentication. Keep it on a trusted machine. Five requests may be in flight, including the active job. Additional requests receive HTTP 429. The HTTP threads enqueue work for one inference thread.
 - **--fraction** optionally caps PyTorch's allocator as a fraction of device capacity. Other programs, CUDA contexts and desktops also need memory. Monitor the full device.
 
+## Windows desktop panel
+
+On 64-bit Windows, use the [desktop and tray panel](windows/README.md) to control an existing local VoxCPM2 scheduled task. It shows service state, request counts and GPU memory. Closing the window hides it in the notification area. Stopping the service requires confirmation and an idle queue.
+
+~~~powershell
+.\windows\install.ps1 -TaskName 'VoxCPM2' -Port 9882
+~~~
+
+Replace the example task name with your own. The installer builds the Chinese-language WPF app locally and creates a desktop shortcut. It leaves the task and its boot settings intact.
+
 ## How it works
 
 | Input | Execution |
